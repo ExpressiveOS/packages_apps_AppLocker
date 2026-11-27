@@ -1,6 +1,19 @@
 <resources>
-    <string name="verify_dialog_summary">Before opening %s, please confirm your identity.</string>
+    <string name="app_name">AppLocker</string>
+    <string name="default_app_label">App</string>
+    <string name="verify_dialog_summary">Before opening %1$s, please confirm your identity.</string>
     <string name="verify_dialog_title">Verify your identity</string>
+    <string name="biometric_title_unlock">Unlock %1$s</string>
+    <string name="biometric_use_pin">Use PIN</string>
+    <string name="biometric_use_password">Use password</string>
+    <string name="biometric_use_pattern">Use pattern</string>
+    <string name="action_use_biometrics">Use biometrics</string>
+    <string name="action_use_fingerprint">Use fingerprint</string>
+    <string name="action_use_face_unlock">Use face unlock</string>
+    <string name="action_show_password">Show password</string>
+    <string name="action_hide_password">Hide password</string>
+    <string name="pin_dots_content_description">%1$d of %2$d digits entered</string>
+    <string name="pattern_accessibility_hint">Pattern unlock grid. Use biometrics or cancel to go back.</string>
     <string name="lockpassword_confirm_your_password_header">Re-enter your password</string>
     <string name="lockpassword_confirm_your_pattern_header">Confirm your pattern</string>
     <string name="lockpassword_confirm_your_pin_header">Re-enter your PIN</string>

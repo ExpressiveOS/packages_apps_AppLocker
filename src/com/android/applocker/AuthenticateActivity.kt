@@ -1,4 +1,4 @@
-@file:OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@file:OptIn(ExperimentalMaterial3ExpressiveApi::class, ExperimentalLayoutApi::class)
 
 package com.android.applocker
 
@@ -29,10 +29,15 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -81,16 +86,21 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.core.graphics.drawable.toBitmap
 import androidx.lifecycle.lifecycleScope
@@ -127,7 +137,7 @@ class AuthenticateActivity : ComponentActivity() {
     private lateinit var securityManager: SandboxSecurityManager
     private var packageName: String? = null
     private var userId: Int = 0
-    private var appLabel: String = "App"
+    private var appLabel: String = ""
 
     private var authState: AuthState = AuthState.IDLE
     private var biometricCancellationSignal: CancellationSignal? = null
@@ -170,8 +180,12 @@ class AuthenticateActivity : ComponentActivity() {
             ?: UserHandle.getUserId(intent.getIntExtra(EXTRA_LOCKED_UID, 0))
 
         appLabel = intent.getStringExtra(EXTRA_APP_LABEL)
-            ?: packageName
-            ?: "App"
+            ?: packageName?.let { pkg ->
+                runCatching {
+                    packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString()
+                }.getOrDefault(pkg)
+            }
+            ?: getString(R.string.default_app_label)
 
         securityManager = SandboxSecurityManager(this)
 
@@ -218,11 +232,11 @@ class AuthenticateActivity : ComponentActivity() {
                         .fillMaxSize()
                         .background(
                             MaterialTheme.colorScheme.surfaceContainerLowest.copy(
-                                alpha = if (blurActive) 0.90f else 1.0f,
+                                alpha = if (blurActive) 0.72f else 1.0f,
                             ),
                         ),
                 ) {
-                    if (focused && snap != null) {
+                    if (snap != null) {
                         AuthenticateScreen(
                             securityManager = securityManager,
                             securityType = snap.securityType,
@@ -233,6 +247,7 @@ class AuthenticateActivity : ComponentActivity() {
                             biometricType = snap.biometricType,
                             onBiometricClick = { showBiometricPrompt() },
                             isPreferBiometric = snap.isPreferBiometric,
+                            hasWindowFocus = focused,
                             isExiting = isExiting.value,
                         )
                     }
@@ -245,15 +260,7 @@ class AuthenticateActivity : ComponentActivity() {
         super.onWindowFocusChanged(hasFocus)
         Log.d(TAG, lifecycleTag("onWindowFocusChanged") + " hasFocus=" + hasFocus)
         if (hasFocus && !hasWindowFocus.value) {
-            lifecycleScope.launch {
-                val deferMs = if (isExpressiveReducedMotionEnabled(this@AuthenticateActivity)) {
-                    80L
-                } else {
-                    UI_DEFER_MS
-                }
-                delay(deferMs)
-                hasWindowFocus.value = true
-            }
+            hasWindowFocus.value = true
         }
     }
 
@@ -312,14 +319,14 @@ class AuthenticateActivity : ComponentActivity() {
         authState = AuthState.PROMPT_SHOWING
 
         val negativeButtonText = when (securitySnapshot.value?.securityType) {
-            SecurityType.PIN -> "Use PIN"
-            SecurityType.PASSWORD -> "Use Password"
-            SecurityType.PATTERN -> "Use Pattern"
-            else -> "Cancel"
+            SecurityType.PIN -> getString(R.string.biometric_use_pin)
+            SecurityType.PASSWORD -> getString(R.string.biometric_use_password)
+            SecurityType.PATTERN -> getString(R.string.biometric_use_pattern)
+            else -> getString(android.R.string.cancel)
         }
 
         val prompt = BiometricPrompt.Builder(this)
-            .setTitle("Unlock $appLabel")
+            .setTitle(getString(R.string.biometric_title_unlock, appLabel))
             .setNegativeButton(negativeButtonText, mainExecutor) { _, _ ->
                 if (authState == AuthState.PROMPT_SHOWING) authState = AuthState.IDLE
             }
@@ -342,10 +349,14 @@ class AuthenticateActivity : ComponentActivity() {
                 ) {
                     super.onAuthenticationSucceeded(result)
                     biometricCancellationSignal = null
-                    if (authState == AuthState.PROMPT_SHOWING) {
+                    if (authState != AuthState.FINISHED && authState != AuthState.EXITING) {
                         authState = AuthState.IDLE
                         startExitAnimation(success = true)
                     }
+                }
+
+                override fun onAuthenticationFailed() {
+                    super.onAuthenticationFailed()
                 }
 
                 override fun onAuthenticationError(errorCode: Int, errString: CharSequence?) {
@@ -353,12 +364,13 @@ class AuthenticateActivity : ComponentActivity() {
                     biometricCancellationSignal = null
                     val wasShowing = authState == AuthState.PROMPT_SHOWING
                     if (wasShowing) authState = AuthState.IDLE
-                    if (
-                        wasShowing &&
-                        errorCode != BiometricPrompt.BIOMETRIC_ERROR_USER_CANCELED &&
-                        errorCode != BiometricPrompt.BIOMETRIC_ERROR_NEGATIVE_BUTTON &&
-                        errorCode != BiometricPrompt.BIOMETRIC_ERROR_CANCELED
-                    ) {
+                    val stayOnCredentialScreen =
+                        errorCode == BiometricPrompt.BIOMETRIC_ERROR_USER_CANCELED ||
+                            errorCode == BiometricPrompt.BIOMETRIC_ERROR_NEGATIVE_BUTTON ||
+                            errorCode == BiometricPrompt.BIOMETRIC_ERROR_CANCELED ||
+                            errorCode == BiometricPrompt.BIOMETRIC_ERROR_LOCKOUT ||
+                            errorCode == BiometricPrompt.BIOMETRIC_ERROR_LOCKOUT_PERMANENT
+                    if (wasShowing && !stayOnCredentialScreen) {
                         cancelAndFinish()
                     }
                 }
@@ -444,7 +456,6 @@ class AuthenticateActivity : ComponentActivity() {
         const val ACTION_SYSTEM_UNLOCK = "com.android.applocker.action.SYSTEM_UNLOCK"
 
         private const val EXIT_ANIMATION_MS = 220L
-        private const val UI_DEFER_MS = 400L
     }
 }
 
@@ -459,14 +470,21 @@ fun AuthenticateScreen(
     biometricType: SandboxSecurityManager.BiometricType = SandboxSecurityManager.BiometricType.NONE,
     onBiometricClick: () -> Unit = {},
     isPreferBiometric: Boolean = false,
+    hasWindowFocus: Boolean = true,
     isExiting: Boolean = false,
 ) {
     val reducedMotion = rememberExpressiveReducedMotion()
     val haptics = rememberExpressiveHaptics()
     var didAutoTriggerBio by remember { mutableStateOf(false) }
+    var entered by remember { mutableStateOf(reducedMotion) }
 
-    LaunchedEffect(biometricType, isPreferBiometric) {
+    LaunchedEffect(Unit) {
+        entered = true
+    }
+
+    LaunchedEffect(hasWindowFocus, biometricType, isPreferBiometric) {
         if (
+            hasWindowFocus &&
             !didAutoTriggerBio &&
             biometricType != SandboxSecurityManager.BiometricType.NONE &&
             isPreferBiometric
@@ -495,30 +513,138 @@ fun AuthenticateScreen(
     }
 
     val sheetScale by animateFloatAsState(
-        targetValue = if (isExiting && !reducedMotion) 0.94f else 1f,
+        targetValue = when {
+            isExiting && !reducedMotion -> 0.94f
+            !entered && !reducedMotion -> 0.96f
+            else -> 1f
+        },
         animationSpec = spatialSpec,
         label = "AppLockerSheetScale",
     )
     val sheetAlpha by animateFloatAsState(
-        targetValue = if (isExiting) 0f else 1f,
+        targetValue = when {
+            isExiting -> 0f
+            !entered && !reducedMotion -> 0f
+            else -> 1f
+        },
         animationSpec = effectsSpec,
         label = "AppLockerSheetAlpha",
     )
 
     val sheetShape = RoundedCornerShape(PreferenceTokens.CornerRadiusSheet)
 
-    Box(
+    val credentialSection: @Composable () -> Unit = {
+        when (securityType) {
+            SecurityType.PIN -> AppLockerPinPad(
+                onVerifyPin = { pin -> securityManager.verifyCredential(pin) },
+                onSuccess = {
+                    haptics.performConfirm()
+                    onSuccess()
+                },
+            )
+
+            SecurityType.PASSWORD -> AppLockerPasswordField(
+                onVerifyPassword = { password -> securityManager.verifyCredential(password) },
+                onSuccess = {
+                    haptics.performConfirm()
+                    onSuccess()
+                },
+                requestInitialFocus = biometricType == SandboxSecurityManager.BiometricType.NONE ||
+                    !isPreferBiometric,
+            )
+
+            SecurityType.PATTERN -> AppLockerPatternPad(
+                onVerifyPattern = { pattern -> securityManager.verifyPattern(pattern) },
+                onSuccess = {
+                    haptics.performConfirm()
+                    onSuccess()
+                },
+            )
+
+            SecurityType.NONE -> Unit
+        }
+    }
+
+    val actionButtons: @Composable () -> Unit = {
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            OutlinedButton(
+                onClick = {
+                    haptics.performStepTick()
+                    onCancel()
+                },
+                shape = CircleShape,
+                modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = stringResource(android.R.string.cancel),
+                    style = MaterialTheme.typography.labelLargeEmphasized,
+                )
+            }
+
+            if (biometricType != SandboxSecurityManager.BiometricType.NONE) {
+                val bioIcon = if (biometricType == SandboxSecurityManager.BiometricType.FACE) {
+                    Icons.Rounded.Face
+                } else {
+                    Icons.Rounded.Fingerprint
+                }
+                val bioActionLabelRes = when (biometricType) {
+                    SandboxSecurityManager.BiometricType.FACE -> R.string.action_use_face_unlock
+                    SandboxSecurityManager.BiometricType.FINGERPRINT -> R.string.action_use_fingerprint
+                    else -> R.string.action_use_biometrics
+                }
+                ExpressiveMorphButton(
+                    onClick = onBiometricClick,
+                    selected = true,
+                    restingPreset = ExpressiveShapePreset.PILL,
+                    pressedPreset = ExpressiveShapePreset.SQUIRCLE,
+                    selectedPreset = ExpressiveShapePreset.PILL,
+                    containerColor = MaterialTheme.colorScheme.primaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                    contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
+                    modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+                    leadingIcon = {
+                        Icon(
+                            imageVector = bioIcon,
+                            contentDescription = null,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    },
+                ) {
+                    Text(
+                        text = stringResource(bioActionLabelRes),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
+
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .statusBarsPadding()
             .navigationBarsPadding()
+            .displayCutoutPadding()
             .imePadding()
             .padding(horizontal = 16.dp, vertical = 16.dp),
         contentAlignment = Alignment.Center,
     ) {
+        val isCompactLandscape = maxWidth > maxHeight && maxWidth >= 560.dp
+
         ExpressiveBlurSurface(
             modifier = Modifier
-                .widthIn(max = 440.dp)
+                .widthIn(max = if (isCompactLandscape) 760.dp else 440.dp)
                 .fillMaxWidth()
                 .graphicsLayer {
                     scaleX = sheetScale
@@ -529,104 +655,55 @@ fun AuthenticateScreen(
             tintColor = MaterialTheme.colorScheme.surfaceContainerHigh,
             contentAlignment = Alignment.Center,
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 24.dp, vertical = 28.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                AppLockerHeroHeader(
-                    appLabel = appLabel,
-                    appIcon = appIcon,
-                    securityType = securityType,
-                )
-
-                Spacer(modifier = Modifier.height(24.dp))
-
-                when (securityType) {
-                    SecurityType.PIN -> AppLockerPinPad(
-                        onVerifyPin = { pin -> securityManager.verifyCredential(pin) },
-                        onSuccess = {
-                            haptics.performConfirm()
-                            onSuccess()
-                        },
-                    )
-
-                    SecurityType.PASSWORD -> AppLockerPasswordField(
-                        onVerifyPassword = { password -> securityManager.verifyCredential(password) },
-                        onSuccess = {
-                            haptics.performConfirm()
-                            onSuccess()
-                        },
-                        requestInitialFocus = biometricType == SandboxSecurityManager.BiometricType.NONE ||
-                            !isPreferBiometric,
-                    )
-
-                    SecurityType.PATTERN -> AppLockerPatternPad(
-                        onVerifyPattern = { pattern -> securityManager.verifyPattern(pattern) },
-                        onSuccess = {
-                            haptics.performConfirm()
-                            onSuccess()
-                        },
-                    )
-
-                    SecurityType.NONE -> Unit
-                }
-
-                Spacer(modifier = Modifier.height(20.dp))
-
+            if (isCompactLandscape) {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 24.dp, vertical = 20.dp),
+                    horizontalArrangement = Arrangement.spacedBy(24.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    OutlinedButton(
-                        onClick = {
-                            haptics.performStepTick()
-                            onCancel()
-                        },
-                        shape = CircleShape,
-                        modifier = Modifier.height(48.dp),
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Close,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp),
+                        AppLockerHeroHeader(
+                            appLabel = appLabel,
+                            appIcon = appIcon,
+                            securityType = securityType,
                         )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = stringResource(android.R.string.cancel),
-                            style = MaterialTheme.typography.labelLargeEmphasized,
-                        )
+                        Spacer(modifier = Modifier.height(20.dp))
+                        actionButtons()
                     }
+                    Box(
+                        modifier = Modifier.weight(1f),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        credentialSection()
+                    }
+                }
+            } else {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 24.dp, vertical = 28.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    AppLockerHeroHeader(
+                        appLabel = appLabel,
+                        appIcon = appIcon,
+                        securityType = securityType,
+                    )
 
-                    if (biometricType != SandboxSecurityManager.BiometricType.NONE) {
-                        val bioIcon = if (biometricType == SandboxSecurityManager.BiometricType.FACE) {
-                            Icons.Rounded.Face
-                        } else {
-                            Icons.Rounded.Fingerprint
-                        }
-                        ExpressiveMorphButton(
-                            onClick = onBiometricClick,
-                            selected = true,
-                            restingPreset = ExpressiveShapePreset.PILL,
-                            pressedPreset = ExpressiveShapePreset.SQUIRCLE,
-                            selectedPreset = ExpressiveShapePreset.PILL,
-                            containerColor = MaterialTheme.colorScheme.primaryContainer,
-                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
-                            leadingIcon = {
-                                Icon(
-                                    imageVector = bioIcon,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(20.dp),
-                                )
-                            },
-                        ) {
-                            Text(text = stringResource(R.string.verify_dialog_title))
-                        }
-                    }
+                    Spacer(modifier = Modifier.height(24.dp))
+
+                    credentialSection()
+
+                    Spacer(modifier = Modifier.height(20.dp))
+
+                    actionButtons()
                 }
             }
         }
@@ -639,15 +716,12 @@ private fun AppLockerHeroHeader(
     appIcon: Drawable?,
     securityType: SecurityType,
 ) {
-    var morphed by remember { mutableStateOf(false) }
-
     ExpressiveMorphContainer(
-        active = morphed,
+        active = false,
         inactivePreset = ExpressiveShapePreset.COOKIE_7,
-        activePreset = ExpressiveShapePreset.SOFT_BURST,
+        activePreset = ExpressiveShapePreset.COOKIE_7,
         containerColor = MaterialTheme.colorScheme.primaryContainer,
         contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-        onClick = { morphed = !morphed },
         modifier = Modifier.size(72.dp),
     ) {
         Icon(
@@ -758,12 +832,15 @@ private fun AppLockerPinPad(
         }
     }
 
+    val pinDotsDesc = stringResource(R.string.pin_dots_content_description, enteredPin.length, 4)
+
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
         Row(
             modifier = Modifier
                 .graphicsLayer { translationX = shakeTranslation }
-                .padding(vertical = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(18.dp),
+                .padding(vertical = 4.dp)
+                .semantics { contentDescription = pinDotsDesc },
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             val morph = rememberExpressiveMorph(
@@ -798,24 +875,38 @@ private fun AppLockerPinPad(
                     MorphPolygonShape(morph = morph, progress = dotProgress)
                 }
                 Box(
-                    modifier = Modifier
-                        .size(if (filled) 20.dp else 14.dp)
-                        .clip(dotShape)
-                        .background(dotColor),
+                    modifier = Modifier.size(24.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(if (filled) 20.dp else 14.dp)
+                            .clip(dotShape)
+                            .background(dotColor),
+                    )
+                }
+            }
+        }
+
+        Box(
+            modifier = Modifier
+                .height(24.dp)
+                .padding(top = 4.dp)
+                .semantics { liveRegion = LiveRegionMode.Assertive },
+            contentAlignment = Alignment.Center,
+        ) {
+            if (isError) {
+                Text(
+                    text = stringResource(com.android.axion.sandbox.shared.R.string.pin_error_incorrect),
+                    style = MaterialTheme.typography.labelMediumEmphasized,
+                    color = MaterialTheme.colorScheme.error,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }
 
-        if (isError) {
-            Spacer(modifier = Modifier.height(6.dp))
-            Text(
-                text = stringResource(com.android.axion.sandbox.shared.R.string.pin_error_incorrect),
-                style = MaterialTheme.typography.labelMediumEmphasized,
-                color = MaterialTheme.colorScheme.error,
-            )
-        }
-
-        Spacer(modifier = Modifier.height(20.dp))
+        Spacer(modifier = Modifier.height(12.dp))
 
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
             listOf(
@@ -972,7 +1063,9 @@ private fun AppLockerPasswordField(
                 ) {
                     Icon(
                         imageVector = if (visible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                        contentDescription = null,
+                        contentDescription = stringResource(
+                            if (visible) R.string.action_hide_password else R.string.action_show_password,
+                        ),
                     )
                 }
             },
@@ -992,7 +1085,9 @@ private fun AppLockerPasswordField(
             pressedPreset = ExpressiveShapePreset.SQUIRCLE,
             selectedPreset = ExpressiveShapePreset.PILL,
             hapticOnClick = false,
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .defaultMinSize(minHeight = 48.dp),
         ) {
             Text(text = stringResource(com.android.axion.sandbox.shared.R.string.action_continue))
         }
@@ -1008,23 +1103,45 @@ private fun AppLockerPatternPad(
     val density = LocalDensity.current
     var selectedDots by remember { mutableStateOf<List<Int>>(emptyList()) }
     var currentTouch by remember { mutableStateOf<Offset?>(null) }
-    var dotPositions by remember { mutableStateOf<Map<Int, Offset>>(emptyMap()) }
+    var padSize by remember { mutableStateOf(IntSize.Zero) }
     var isError by remember { mutableStateOf(false) }
+
+    val dotPositions = remember(padSize) {
+        computePatternDotPositions(padSize)
+    }
+
+    LaunchedEffect(isError) {
+        if (isError) {
+            delay(1200L)
+            isError = false
+            selectedDots = emptyList()
+        }
+    }
 
     val dotRadius = with(density) { 10.dp.toPx() }
     val touchRadius = with(density) { 36.dp.toPx() }
     val primaryColor = MaterialTheme.colorScheme.primary
     val errorColor = MaterialTheme.colorScheme.error
     val inactiveColor = MaterialTheme.colorScheme.outlineVariant
+    val patternHint = stringResource(R.string.pattern_accessibility_hint)
 
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-        if (isError) {
-            Text(
-                text = stringResource(com.android.axion.sandbox.shared.R.string.pattern_error_incorrect),
-                style = MaterialTheme.typography.labelMediumEmphasized,
-                color = errorColor,
-            )
-            Spacer(modifier = Modifier.height(8.dp))
+        Box(
+            modifier = Modifier
+                .height(24.dp)
+                .padding(bottom = 4.dp)
+                .semantics { liveRegion = LiveRegionMode.Assertive },
+            contentAlignment = Alignment.Center,
+        ) {
+            if (isError) {
+                Text(
+                    text = stringResource(com.android.axion.sandbox.shared.R.string.pattern_error_incorrect),
+                    style = MaterialTheme.typography.labelMediumEmphasized,
+                    color = errorColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
 
         Box(
@@ -1037,7 +1154,9 @@ private fun AppLockerPatternPad(
                     color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f),
                     shape = RoundedCornerShape(PreferenceTokens.CornerRadiusOuter),
                 )
-                .pointerInput(Unit) {
+                .semantics { contentDescription = patternHint }
+                .onSizeChanged { padSize = it }
+                .pointerInput(dotPositions) {
                     detectDragGestures(
                         onDragStart = { offset ->
                             isError = false
@@ -1063,11 +1182,11 @@ private fun AppLockerPatternPad(
                                 if (onVerifyPattern(selectedDots)) {
                                     onSuccess()
                                 } else {
-                                    haptics.performBoundaryBump()
+                                                        haptics.performBoundaryBump()
                                     isError = true
                                 }
                             } else if (selectedDots.isNotEmpty()) {
-                                haptics.performBoundaryBump()
+                                                haptics.performBoundaryBump()
                                 isError = true
                             }
                         },
@@ -1079,18 +1198,11 @@ private fun AppLockerPatternPad(
                 },
         ) {
             Canvas(modifier = Modifier.fillMaxSize()) {
-                val cellSize = size.width / 3f
-                val positions = mutableMapOf<Int, Offset>()
-                for (row in 0 until 3) {
-                    for (col in 0 until 3) {
-                        val idx = row * 3 + col
-                        positions[idx] = Offset(
-                            x = col * cellSize + cellSize / 2f,
-                            y = row * cellSize + cellSize / 2f,
-                        )
-                    }
+                val positions = if (dotPositions.isNotEmpty()) {
+                    dotPositions
+                } else {
+                    computePatternDotPositions(IntSize(size.width.toInt(), size.height.toInt()))
                 }
-                dotPositions = positions
 
                 val lineColor = if (isError) errorColor else primaryColor
                 if (selectedDots.size > 1) {
@@ -1145,6 +1257,22 @@ private fun AppLockerPatternPad(
             }
         }
     }
+}
+
+private fun computePatternDotPositions(size: IntSize): Map<Int, Offset> {
+    if (size.width <= 0 || size.height <= 0) return emptyMap()
+    val cellW = size.width / 3f
+    val cellH = size.height / 3f
+    val positions = HashMap<Int, Offset>(9)
+    for (row in 0 until 3) {
+        for (col in 0 until 3) {
+            positions[row * 3 + col] = Offset(
+                x = col * cellW + cellW / 2f,
+                y = row * cellH + cellH / 2f,
+            )
+        }
+    }
+    return positions
 }
 
 private fun findNearestDot(
