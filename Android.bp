@@ -19,6 +19,7 @@ android_app {
     },
 
     static_libs: [
+        "ax_compose",
         "ax_sandbox_shared",
         "androidx.activity_activity-compose",
         "androidx.core_core-ktx",
@@ -31,6 +32,7 @@ android_app {
         "androidx.startup_startup-runtime",
         "androidx.biometric_biometric",
         "com.google.android.material_material",
+        "androidx.compose.animation_animation",
         "androidx.compose.animation_animation-core",
         "androidx.compose.foundation_foundation",
         "androidx.compose.material3_material3",
@@ -38,23 +40,24 @@ android_app {
         "androidx.compose.material_material-icons-extended",
         "androidx.compose.runtime_runtime",
         "androidx.compose.ui_ui",
+        "androidx.graphics_graphics-shapes",
     ],
 
     kotlincflags: [
         "-Xjvm-default=all",
-        "-Xopt-in=kotlin.RequiresOptIn",
+        "-opt-in=kotlin.RequiresOptIn",
         "-P plugin:androidx.compose.compiler.plugins.kotlin:sourceInformation=true",
     ],
-    
+
     required: [
         "privapp_whitelist_com.android.applocker",
     ],
 }
 
 prebuilt_etc {
-     name: "privapp_whitelist_com.android.applocker",
-     system_ext_specific: true,
-     sub_dir: "permissions",
-     src: "privapp_whitelist_com.android.applocker.xml",
-     filename_from_src: true,
+    name: "privapp_whitelist_com.android.applocker",
+    system_ext_specific: true,
+    sub_dir: "permissions",
+    src: "privapp_whitelist_com.android.applocker.xml",
+    filename_from_src: true,
 }
