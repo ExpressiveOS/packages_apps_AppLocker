@@ -15,6 +15,7 @@ import android.os.Process
 import android.os.UserHandle
 import android.util.Log
 import android.view.WindowManager
+import android.view.accessibility.AccessibilityManager
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
@@ -26,6 +27,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -38,6 +40,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.displayCutoutPadding
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -70,11 +73,15 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -87,12 +94,15 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -100,6 +110,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.core.graphics.drawable.toBitmap
@@ -126,6 +137,7 @@ import kotlin.math.pow
 import kotlin.math.sin
 import kotlin.math.sqrt
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -136,14 +148,21 @@ class AuthenticateActivity : ComponentActivity() {
 
     private lateinit var securityManager: SandboxSecurityManager
     private var packageName: String? = null
-    private var userId: Int = 0
+    private var lockedUid: Int = -1
+    private var userId: Int = UserHandle.USER_SYSTEM
     private var appLabel: String = ""
 
     private var authState: AuthState = AuthState.IDLE
+    private var hasUnlocked: Boolean = false
+    private var isStopped: Boolean = false
     private var biometricCancellationSignal: CancellationSignal? = null
+    private var loadSnapshotJob: Job? = null
+    private var exitAnimationJob: Job? = null
 
     private val isExiting = mutableStateOf(false)
     private val hasWindowFocus = mutableStateOf(false)
+    private val appLabelState = mutableStateOf("")
+    private val authSessionKey = mutableStateOf(0)
     private val securitySnapshot = mutableStateOf<SecuritySnapshot?>(null)
 
     private data class SecuritySnapshot(
@@ -173,54 +192,15 @@ class AuthenticateActivity : ComponentActivity() {
             },
         )
 
-        packageName = intent.getStringExtra(EXTRA_PACKAGE_NAME)
-            ?: intent.getStringExtra(EXTRA_LOCKED_PACKAGE)
-
-        userId = intent.getIntExtra(EXTRA_USER_ID, 0).takeIf { it != 0 }
-            ?: UserHandle.getUserId(intent.getIntExtra(EXTRA_LOCKED_UID, 0))
-
-        appLabel = intent.getStringExtra(EXTRA_APP_LABEL)
-            ?: packageName?.let { pkg ->
-                runCatching {
-                    packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString()
-                }.getOrDefault(pkg)
-            }
-            ?: getString(R.string.default_app_label)
-
         securityManager = SandboxSecurityManager(this)
-
-        lifecycleScope.launch {
-            val snap = withContext(Dispatchers.IO) {
-                if (!securityManager.isSetup()) return@withContext null
-                val bioType = if (
-                    securityManager.isBiometricEnabled() &&
-                    securityManager.isBiometricAvailable()
-                ) {
-                    securityManager.getBiometricType()
-                } else {
-                    SandboxSecurityManager.BiometricType.NONE
-                }
-                val icon = packageName?.let { pkg ->
-                    runCatching { packageManager.getApplicationIcon(pkg) }.getOrNull()
-                }
-                SecuritySnapshot(
-                    securityType = securityManager.getSecurityType(),
-                    biometricType = bioType,
-                    isPreferBiometric = securityManager.isPreferBiometric(),
-                    appIcon = icon,
-                )
-            }
-            if (snap == null) {
-                unlockAndFinish()
-                return@launch
-            }
-            securitySnapshot.value = snap
-        }
+        applyTargetIntent(intent)
 
         setContent {
             AppLockerTheme {
                 val snap = securitySnapshot.value
                 val focused = hasWindowFocus.value
+                val currentLabel = appLabelState.value
+                val sessionKey = authSessionKey.value
                 val blurActive = rememberExpressiveBlurActive()
 
                 LaunchedEffect(blurActive) {
@@ -237,35 +217,113 @@ class AuthenticateActivity : ComponentActivity() {
                         ),
                 ) {
                     if (snap != null) {
-                        AuthenticateScreen(
-                            securityManager = securityManager,
-                            securityType = snap.securityType,
-                            appLabel = appLabel,
-                            appIcon = snap.appIcon,
-                            onSuccess = { startExitAnimation(success = true) },
-                            onCancel = { startExitAnimation(success = false) },
-                            biometricType = snap.biometricType,
-                            onBiometricClick = { showBiometricPrompt() },
-                            isPreferBiometric = snap.isPreferBiometric,
-                            hasWindowFocus = focused,
-                            isExiting = isExiting.value,
-                        )
+                        key(sessionKey) {
+                            AuthenticateScreen(
+                                securityManager = securityManager,
+                                securityType = snap.securityType,
+                                appLabel = currentLabel,
+                                appIcon = snap.appIcon,
+                                onSuccess = { startExitAnimation(success = true) },
+                                onCancel = { startExitAnimation(success = false) },
+                                biometricType = snap.biometricType,
+                                onBiometricClick = { showBiometricPrompt() },
+                                isPreferBiometric = snap.isPreferBiometric,
+                                hasWindowFocus = focused,
+                                isExiting = isExiting.value,
+                            )
+                        }
                     }
                 }
             }
         }
     }
 
+    private fun applyTargetIntent(targetIntent: Intent?) {
+        exitAnimationJob?.cancel()
+        exitAnimationJob = null
+        loadSnapshotJob?.cancel()
+        loadSnapshotJob = null
+        biometricCancellationSignal?.cancel()
+        biometricCancellationSignal = null
+
+        authState = AuthState.IDLE
+        hasUnlocked = false
+        isExiting.value = false
+        securitySnapshot.value = null
+
+        val targetPkg = targetIntent?.getStringExtra(EXTRA_PACKAGE_NAME)
+            ?: targetIntent?.getStringExtra(EXTRA_LOCKED_PACKAGE)
+        val rawLockedUid = targetIntent?.getIntExtra(EXTRA_LOCKED_UID, -1) ?: -1
+        val resolvedUserId = when {
+            targetIntent?.hasExtra(EXTRA_USER_ID) == true -> {
+                targetIntent.getIntExtra(EXTRA_USER_ID, UserHandle.USER_SYSTEM)
+            }
+            rawLockedUid >= 0 -> UserHandle.getUserId(rawLockedUid)
+            else -> UserHandle.USER_SYSTEM
+        }
+        val resolvedLabel = targetIntent?.getStringExtra(EXTRA_APP_LABEL)
+            ?: targetPkg?.let { pkg ->
+                try {
+                    packageManager.getApplicationLabel(
+                        packageManager.getApplicationInfo(pkg, 0),
+                    ).toString()
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed to resolve label for $pkg", e)
+                    pkg
+                }
+            }
+            ?: getString(R.string.default_app_label)
+
+        packageName = targetPkg
+        lockedUid = rawLockedUid
+        userId = resolvedUserId
+        appLabel = resolvedLabel
+        appLabelState.value = resolvedLabel
+        authSessionKey.value = authSessionKey.value + 1
+
+        loadSnapshotJob = lifecycleScope.launch {
+            val snap = withContext(Dispatchers.IO) {
+                if (!securityManager.isSetup()) return@withContext null
+                val bioType = if (
+                    securityManager.isBiometricEnabled() &&
+                    securityManager.isBiometricAvailable()
+                ) {
+                    securityManager.getBiometricType()
+                } else {
+                    SandboxSecurityManager.BiometricType.NONE
+                }
+                val icon = targetPkg?.let { pkg ->
+                    try {
+                        packageManager.getApplicationIcon(pkg)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Failed to resolve icon for $pkg", e)
+                        null
+                    }
+                }
+                SecuritySnapshot(
+                    securityType = securityManager.getSecurityType(),
+                    biometricType = bioType,
+                    isPreferBiometric = securityManager.isPreferBiometric(),
+                    appIcon = icon,
+                )
+            }
+            if (snap == null) {
+                unlockAndFinish()
+                return@launch
+            }
+            securitySnapshot.value = snap
+        }
+    }
+
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         Log.d(TAG, lifecycleTag("onWindowFocusChanged") + " hasFocus=" + hasFocus)
-        if (hasFocus && !hasWindowFocus.value) {
-            hasWindowFocus.value = true
-        }
+        hasWindowFocus.value = hasFocus
     }
 
     override fun onStart() {
         super.onStart()
+        isStopped = false
         Log.d(TAG, lifecycleTag("onStart"))
     }
 
@@ -276,11 +334,13 @@ class AuthenticateActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
         Log.d(
             TAG,
             lifecycleTag("onNewIntent") + " action=" + intent.action +
                 " extras=" + intent.extras?.keySet(),
         )
+        applyTargetIntent(intent)
     }
 
     override fun onRestart() {
@@ -290,7 +350,18 @@ class AuthenticateActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
+        isStopped = true
         Log.d(TAG, lifecycleTag("onStop") + " isFinishing=" + isFinishing)
+        if (!isChangingConfigurations && !isFinishing && authState != AuthState.FINISHED) {
+            biometricCancellationSignal?.cancel()
+            biometricCancellationSignal = null
+            if (hasUnlocked) {
+                authState = AuthState.FINISHED
+                finish()
+            } else {
+                cancelAndFinish()
+            }
+        }
     }
 
     private fun lifecycleTag(phase: String): String {
@@ -298,24 +369,46 @@ class AuthenticateActivity : ComponentActivity() {
         return "$phase pid=${Process.myPid()} inst=$inst task=$taskId state=$authState finishing=$isFinishing"
     }
 
+    private fun commitUnlock() {
+        if (hasUnlocked) return
+        hasUnlocked = true
+        val pkg = packageName
+        if (pkg != null) {
+            try {
+                (getSystemService(Context.AX_SANDBOX_SERVICE) as? AxSandboxManager)
+                    ?.unlockApp(pkg, userId)
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to notify AxSandboxManager unlockApp for $pkg", e)
+            }
+        }
+        setResult(Activity.RESULT_OK, buildResultData())
+    }
+
     private fun startExitAnimation(success: Boolean) {
         if (authState == AuthState.EXITING || authState == AuthState.FINISHED) return
+        biometricCancellationSignal?.cancel()
+        biometricCancellationSignal = null
+        if (success) {
+            // Commit unlock synchronously before any exit animation delay so teardown cannot drop it.
+            commitUnlock()
+        }
         authState = AuthState.EXITING
         isExiting.value = true
 
         if (isExpressiveReducedMotionEnabled(this)) {
-            if (success) unlockAndFinish() else cancelAndFinish()
+            if (success) finishUnlocked() else cancelAndFinish()
             return
         }
 
-        lifecycleScope.launch {
+        exitAnimationJob?.cancel()
+        exitAnimationJob = lifecycleScope.launch {
             delay(EXIT_ANIMATION_MS)
-            if (success) unlockAndFinish() else cancelAndFinish()
+            if (success) finishUnlocked() else cancelAndFinish()
         }
     }
 
     private fun showBiometricPrompt() {
-        if (authState != AuthState.IDLE || isFinishing) return
+        if (authState != AuthState.IDLE || isFinishing || isStopped) return
         authState = AuthState.PROMPT_SHOWING
 
         val negativeButtonText = when (securitySnapshot.value?.securityType) {
@@ -365,11 +458,13 @@ class AuthenticateActivity : ComponentActivity() {
                     val wasShowing = authState == AuthState.PROMPT_SHOWING
                     if (wasShowing) authState = AuthState.IDLE
                     val stayOnCredentialScreen =
-                        errorCode == BiometricPrompt.BIOMETRIC_ERROR_USER_CANCELED ||
-                            errorCode == BiometricPrompt.BIOMETRIC_ERROR_NEGATIVE_BUTTON ||
-                            errorCode == BiometricPrompt.BIOMETRIC_ERROR_CANCELED ||
-                            errorCode == BiometricPrompt.BIOMETRIC_ERROR_LOCKOUT ||
-                            errorCode == BiometricPrompt.BIOMETRIC_ERROR_LOCKOUT_PERMANENT
+                        !isStopped && (
+                            errorCode == BiometricPrompt.BIOMETRIC_ERROR_USER_CANCELED ||
+                                errorCode == BiometricPrompt.BIOMETRIC_ERROR_NEGATIVE_BUTTON ||
+                                errorCode == BiometricPrompt.BIOMETRIC_ERROR_CANCELED ||
+                                errorCode == BiometricPrompt.BIOMETRIC_ERROR_LOCKOUT ||
+                                errorCode == BiometricPrompt.BIOMETRIC_ERROR_LOCKOUT_PERMANENT
+                            )
                     if (wasShowing && !stayOnCredentialScreen) {
                         cancelAndFinish()
                     }
@@ -379,13 +474,8 @@ class AuthenticateActivity : ComponentActivity() {
     }
 
     private fun setupWindowForOverlay() {
+        setShowWhenLocked(false)
         window?.apply {
-            addFlags(
-                WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
-                    WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD or
-                    WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON or
-                    WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
-            )
             attributes = attributes?.apply {
                 privateFlags = privateFlags or
                     WindowManager.LayoutParams.SYSTEM_FLAG_SHOW_FOR_ALL_USERS
@@ -395,24 +485,31 @@ class AuthenticateActivity : ComponentActivity() {
 
     private fun buildResultData(): Intent = Intent().apply {
         putExtra(EXTRA_LOCKED_PACKAGE, packageName)
-        putExtra(EXTRA_LOCKED_UID, userId)
+        if (lockedUid >= 0) {
+            putExtra(EXTRA_LOCKED_UID, lockedUid)
+        }
         putExtra(EXTRA_USER_ID, userId)
+    }
+
+    private fun finishUnlocked() {
+        if (authState == AuthState.FINISHED || isFinishing) return
+        authState = AuthState.FINISHED
+        commitUnlock()
+        finish()
     }
 
     private fun unlockAndFinish() {
         if (authState == AuthState.FINISHED || isFinishing) return
         authState = AuthState.FINISHED
-        if (packageName != null) {
-            (getSystemService(Context.AX_SANDBOX_SERVICE) as? AxSandboxManager)
-                ?.unlockApp(packageName!!, userId)
-        }
-        setResult(Activity.RESULT_OK, buildResultData())
+        commitUnlock()
         finish()
     }
 
     private fun cancelAndFinish() {
         if (authState == AuthState.FINISHED || isFinishing) return
         authState = AuthState.FINISHED
+        biometricCancellationSignal?.cancel()
+        biometricCancellationSignal = null
         setResult(Activity.RESULT_CANCELED, buildResultData())
         finish()
     }
@@ -438,6 +535,10 @@ class AuthenticateActivity : ComponentActivity() {
 
     override fun onDestroy() {
         Log.d(TAG, lifecycleTag("onDestroy"))
+        exitAnimationJob?.cancel()
+        exitAnimationJob = null
+        loadSnapshotJob?.cancel()
+        loadSnapshotJob = null
         biometricCancellationSignal?.cancel()
         biometricCancellationSignal = null
         super.onDestroy()
@@ -536,7 +637,11 @@ fun AuthenticateScreen(
     val credentialSection: @Composable () -> Unit = {
         when (securityType) {
             SecurityType.PIN -> AppLockerPinPad(
-                onVerifyPin = { pin -> securityManager.verifyCredential(pin) },
+                onVerifyPin = { pin ->
+                    withContext(Dispatchers.Default) {
+                        securityManager.verifyCredential(pin)
+                    }
+                },
                 onSuccess = {
                     haptics.performConfirm()
                     onSuccess()
@@ -544,7 +649,11 @@ fun AuthenticateScreen(
             )
 
             SecurityType.PASSWORD -> AppLockerPasswordField(
-                onVerifyPassword = { password -> securityManager.verifyCredential(password) },
+                onVerifyPassword = { password ->
+                    withContext(Dispatchers.Default) {
+                        securityManager.verifyCredential(password)
+                    }
+                },
                 onSuccess = {
                     haptics.performConfirm()
                     onSuccess()
@@ -554,7 +663,11 @@ fun AuthenticateScreen(
             )
 
             SecurityType.PATTERN -> AppLockerPatternPad(
-                onVerifyPattern = { pattern -> securityManager.verifyPattern(pattern) },
+                onVerifyPattern = { pattern ->
+                    withContext(Dispatchers.Default) {
+                        securityManager.verifyPattern(pattern)
+                    }
+                },
                 onSuccess = {
                     haptics.performConfirm()
                     onSuccess()
@@ -640,7 +753,7 @@ fun AuthenticateScreen(
             .padding(horizontal = 16.dp, vertical = 16.dp),
         contentAlignment = Alignment.Center,
     ) {
-        val isCompactLandscape = maxWidth > maxHeight && maxWidth >= 560.dp
+        val isCompactLandscape = maxWidth > maxHeight && maxWidth >= 640.dp
 
         ExpressiveBlurSurface(
             modifier = Modifier
@@ -794,13 +907,14 @@ private fun AppLockerHeroHeader(
 
 @Composable
 private fun AppLockerPinPad(
-    onVerifyPin: (String) -> Boolean,
+    onVerifyPin: suspend (String) -> Boolean,
     onSuccess: () -> Unit,
 ) {
     val reducedMotion = rememberExpressiveReducedMotion()
     val haptics = rememberExpressiveHaptics()
     var enteredPin by remember { mutableStateOf("") }
     var isError by remember { mutableStateOf(false) }
+    var isVerifying by remember { mutableStateOf(false) }
 
     val shakeProgress by animateFloatAsState(
         targetValue = if (isError && !reducedMotion) 1f else 0f,
@@ -819,149 +933,165 @@ private fun AppLockerPinPad(
 
     LaunchedEffect(enteredPin) {
         if (enteredPin.length == 4) {
-            if (!reducedMotion) delay(90)
-            if (onVerifyPin(enteredPin)) {
-                onSuccess()
-            } else {
-                haptics.performBoundaryBump()
-                isError = true
-                delay(if (reducedMotion) 120L else 380L)
-                isError = false
-                enteredPin = ""
+            isVerifying = true
+            try {
+                if (!reducedMotion) delay(90)
+                if (onVerifyPin(enteredPin)) {
+                    onSuccess()
+                } else {
+                    haptics.performBoundaryBump()
+                    isError = true
+                    delay(if (reducedMotion) 120L else 380L)
+                    isError = false
+                    enteredPin = ""
+                }
+            } finally {
+                isVerifying = false
             }
         }
     }
 
     val pinDotsDesc = stringResource(R.string.pin_dots_content_description, enteredPin.length, 4)
 
-    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-        Row(
-            modifier = Modifier
-                .graphicsLayer { translationX = shakeTranslation }
-                .padding(vertical = 4.dp)
-                .semantics { contentDescription = pinDotsDesc },
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            val morph = rememberExpressiveMorph(
-                start = ExpressivePolygons.Squircle,
-                end = ExpressivePolygons.Cookie7,
-            )
-            repeat(4) { index ->
-                val filled = index < enteredPin.length
-                val dotProgress by animateFloatAsState(
-                    targetValue = if (filled) 1f else 0f,
-                    animationSpec = if (reducedMotion) {
-                        snap()
-                    } else {
-                        MaterialTheme.motionScheme.fastSpatialSpec()
-                    },
-                    label = "PinDotMorph_$index",
+    BoxWithConstraints(
+        modifier = Modifier.fillMaxWidth(),
+        contentAlignment = Alignment.Center,
+    ) {
+        val keySpacing = if (maxWidth < 252.dp) 10.dp else 16.dp
+        val keySize = ((maxWidth - keySpacing * 2) / 3f).coerceIn(48.dp, 68.dp)
+
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Row(
+                modifier = Modifier
+                    .graphicsLayer { translationX = shakeTranslation }
+                    .padding(vertical = 4.dp)
+                    .semantics { contentDescription = pinDotsDesc },
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                val morph = rememberExpressiveMorph(
+                    start = ExpressivePolygons.Squircle,
+                    end = ExpressivePolygons.Cookie7,
                 )
-                val dotColor by animateColorAsState(
-                    targetValue = when {
-                        isError -> MaterialTheme.colorScheme.error
-                        filled -> MaterialTheme.colorScheme.primary
-                        else -> MaterialTheme.colorScheme.outlineVariant
-                    },
-                    animationSpec = if (reducedMotion) {
-                        snap()
-                    } else {
-                        MaterialTheme.motionScheme.fastEffectsSpec()
-                    },
-                    label = "PinDotColor_$index",
-                )
-                val dotShape = remember(morph, dotProgress) {
-                    MorphPolygonShape(morph = morph, progress = dotProgress)
-                }
-                Box(
-                    modifier = Modifier.size(24.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(if (filled) 20.dp else 14.dp)
-                            .clip(dotShape)
-                            .background(dotColor),
+                repeat(4) { index ->
+                    val filled = index < enteredPin.length
+                    val dotProgress by animateFloatAsState(
+                        targetValue = if (filled) 1f else 0f,
+                        animationSpec = if (reducedMotion) {
+                            snap()
+                        } else {
+                            MaterialTheme.motionScheme.fastSpatialSpec()
+                        },
+                        label = "PinDotMorph_$index",
                     )
-                }
-            }
-        }
-
-        Box(
-            modifier = Modifier
-                .height(24.dp)
-                .padding(top = 4.dp)
-                .semantics { liveRegion = LiveRegionMode.Assertive },
-            contentAlignment = Alignment.Center,
-        ) {
-            if (isError) {
-                Text(
-                    text = stringResource(com.android.axion.sandbox.shared.R.string.pin_error_incorrect),
-                    style = MaterialTheme.typography.labelMediumEmphasized,
-                    color = MaterialTheme.colorScheme.error,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
-
-        Spacer(modifier = Modifier.height(12.dp))
-
-        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            listOf(
-                listOf("1", "2", "3"),
-                listOf("4", "5", "6"),
-                listOf("7", "8", "9"),
-            ).forEach { row ->
-                Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                    row.forEach { digit ->
-                        MorphPinKey(
-                            digit = digit,
-                            onClick = {
-                                if (enteredPin.length < 4 && !isError) {
-                                    haptics.performStepTick()
-                                    enteredPin += digit
-                                }
-                            },
+                    val dotColor by animateColorAsState(
+                        targetValue = when {
+                            isError -> MaterialTheme.colorScheme.error
+                            filled -> MaterialTheme.colorScheme.primary
+                            else -> MaterialTheme.colorScheme.outlineVariant
+                        },
+                        animationSpec = if (reducedMotion) {
+                            snap()
+                        } else {
+                            MaterialTheme.motionScheme.fastEffectsSpec()
+                        },
+                        label = "PinDotColor_$index",
+                    )
+                    val dotShape = remember(morph, dotProgress) {
+                        MorphPolygonShape(morph = morph, progress = dotProgress)
+                    }
+                    Box(
+                        modifier = Modifier.size(24.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(if (filled) 20.dp else 14.dp)
+                                .clip(dotShape)
+                                .background(dotColor),
                         )
                     }
                 }
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                Spacer(modifier = Modifier.size(68.dp))
-
-                MorphPinKey(
-                    digit = "0",
-                    onClick = {
-                        if (enteredPin.length < 4 && !isError) {
-                            haptics.performStepTick()
-                            enteredPin += "0"
-                        }
-                    },
-                )
-
-                ExpressiveMorphContainer(
-                    active = false,
-                    inactivePreset = ExpressiveShapePreset.SQUIRCLE,
-                    activePreset = ExpressiveShapePreset.PILL,
-                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                    hapticOnClick = false,
-                    onClick = {
-                        if (enteredPin.isNotEmpty() && !isError) {
-                            haptics.performStepTick()
-                            enteredPin = enteredPin.dropLast(1)
-                        }
-                    },
-                    modifier = Modifier.size(68.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.Backspace,
-                        contentDescription = stringResource(com.android.axion.sandbox.shared.R.string.action_backspace),
-                        modifier = Modifier.size(24.dp),
+            Box(
+                modifier = Modifier
+                    .defaultMinSize(minHeight = 24.dp)
+                    .padding(top = 4.dp)
+                    .semantics { liveRegion = LiveRegionMode.Assertive },
+                contentAlignment = Alignment.Center,
+            ) {
+                if (isError) {
+                    Text(
+                        text = stringResource(com.android.axion.sandbox.shared.R.string.pin_error_incorrect),
+                        style = MaterialTheme.typography.labelMediumEmphasized,
+                        color = MaterialTheme.colorScheme.error,
+                        maxLines = 2,
+                        textAlign = TextAlign.Center,
+                        overflow = TextOverflow.Ellipsis,
                     )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                listOf(
+                    listOf("1", "2", "3"),
+                    listOf("4", "5", "6"),
+                    listOf("7", "8", "9"),
+                ).forEach { row ->
+                    Row(horizontalArrangement = Arrangement.spacedBy(keySpacing)) {
+                        row.forEach { digit ->
+                            MorphPinKey(
+                                digit = digit,
+                                keySize = keySize,
+                                onClick = {
+                                    if (enteredPin.length < 4 && !isError && !isVerifying) {
+                                        haptics.performStepTick()
+                                        enteredPin += digit
+                                    }
+                                },
+                            )
+                        }
+                    }
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(keySpacing)) {
+                    Spacer(modifier = Modifier.size(keySize))
+
+                    MorphPinKey(
+                        digit = "0",
+                        keySize = keySize,
+                        onClick = {
+                            if (enteredPin.length < 4 && !isError && !isVerifying) {
+                                haptics.performStepTick()
+                                enteredPin += "0"
+                            }
+                        },
+                    )
+
+                    ExpressiveMorphContainer(
+                        active = false,
+                        inactivePreset = ExpressiveShapePreset.SQUIRCLE,
+                        activePreset = ExpressiveShapePreset.PILL,
+                        containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                        hapticOnClick = false,
+                        onClick = {
+                            if (enteredPin.isNotEmpty() && !isError && !isVerifying) {
+                                haptics.performStepTick()
+                                enteredPin = enteredPin.dropLast(1)
+                            }
+                        },
+                        modifier = Modifier.size(keySize),
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.Backspace,
+                            contentDescription = stringResource(com.android.axion.sandbox.shared.R.string.action_backspace),
+                            modifier = Modifier.size(24.dp),
+                        )
+                    }
                 }
             }
         }
@@ -971,6 +1101,7 @@ private fun AppLockerPinPad(
 @Composable
 private fun MorphPinKey(
     digit: String,
+    keySize: Dp,
     onClick: () -> Unit,
 ) {
     ExpressiveMorphContainer(
@@ -981,7 +1112,7 @@ private fun MorphPinKey(
         contentColor = MaterialTheme.colorScheme.onSurface,
         hapticOnClick = false,
         onClick = onClick,
-        modifier = Modifier.size(68.dp),
+        modifier = Modifier.size(keySize),
     ) {
         Text(
             text = digit,
@@ -992,16 +1123,18 @@ private fun MorphPinKey(
 
 @Composable
 private fun AppLockerPasswordField(
-    onVerifyPassword: (String) -> Boolean,
+    onVerifyPassword: suspend (String) -> Boolean,
     onSuccess: () -> Unit,
     requestInitialFocus: Boolean,
 ) {
     val haptics = rememberExpressiveHaptics()
+    val scope = rememberCoroutineScope()
     val keyboardController = LocalSoftwareKeyboardController.current
     val focusRequester = remember { FocusRequester() }
     var password by remember { mutableStateOf("") }
     var visible by remember { mutableStateOf(false) }
     var isError by remember { mutableStateOf(false) }
+    var isVerifying by remember { mutableStateOf(false) }
 
     LaunchedEffect(requestInitialFocus) {
         if (requestInitialFocus) {
@@ -1011,12 +1144,20 @@ private fun AppLockerPasswordField(
     }
 
     val submit: () -> Unit = {
-        if (password.length >= 4) {
-            if (onVerifyPassword(password)) {
-                onSuccess()
-            } else {
-                haptics.performBoundaryBump()
-                isError = true
+        if (password.length >= 4 && !isVerifying) {
+            val candidate = password
+            isVerifying = true
+            scope.launch {
+                try {
+                    if (onVerifyPassword(candidate)) {
+                        onSuccess()
+                    } else {
+                        haptics.performBoundaryBump()
+                        isError = true
+                    }
+                } finally {
+                    isVerifying = false
+                }
             }
         }
     }
@@ -1037,6 +1178,7 @@ private fun AppLockerPasswordField(
             label = { Text(stringResource(com.android.axion.sandbox.shared.R.string.password_label)) },
             placeholder = { Text(stringResource(com.android.axion.sandbox.shared.R.string.password_placeholder)) },
             singleLine = true,
+            enabled = !isVerifying,
             isError = isError,
             supportingText = if (isError) {
                 { Text(stringResource(com.android.axion.sandbox.shared.R.string.password_error_incorrect)) }
@@ -1079,7 +1221,7 @@ private fun AppLockerPasswordField(
 
         ExpressiveMorphButton(
             onClick = submit,
-            enabled = password.length >= 4,
+            enabled = password.length >= 4 && !isVerifying,
             selected = true,
             restingPreset = ExpressiveShapePreset.PILL,
             pressedPreset = ExpressiveShapePreset.SQUIRCLE,
@@ -1096,25 +1238,82 @@ private fun AppLockerPasswordField(
 
 @Composable
 private fun AppLockerPatternPad(
-    onVerifyPattern: (List<Int>) -> Boolean,
+    onVerifyPattern: suspend (List<Int>) -> Boolean,
     onSuccess: () -> Unit,
 ) {
+    val context = LocalContext.current
+    val reducedMotion = rememberExpressiveReducedMotion()
     val haptics = rememberExpressiveHaptics()
+    val scope = rememberCoroutineScope()
     val density = LocalDensity.current
     var selectedDots by remember { mutableStateOf<List<Int>>(emptyList()) }
     var currentTouch by remember { mutableStateOf<Offset?>(null) }
     var padSize by remember { mutableStateOf(IntSize.Zero) }
     var isError by remember { mutableStateOf(false) }
+    var isVerifying by remember { mutableStateOf(false) }
+
+    val accessibilityManager = remember(context) {
+        context.getSystemService(AccessibilityManager::class.java)
+    }
+    var touchExplorationEnabled by remember {
+        mutableStateOf(accessibilityManager?.isTouchExplorationEnabled == true)
+    }
+    DisposableEffect(accessibilityManager) {
+        val listener = AccessibilityManager.TouchExplorationStateChangeListener { enabled ->
+            touchExplorationEnabled = enabled
+        }
+        accessibilityManager?.addTouchExplorationStateChangeListener(listener)
+        onDispose {
+            accessibilityManager?.removeTouchExplorationStateChangeListener(listener)
+        }
+    }
 
     val dotPositions = remember(padSize) {
         computePatternDotPositions(padSize)
     }
 
-    LaunchedEffect(isError) {
+    LaunchedEffect(isError, reducedMotion) {
         if (isError) {
-            delay(1200L)
+            delay(if (reducedMotion) 250L else 1200L)
             isError = false
             selectedDots = emptyList()
+        }
+    }
+
+    fun appendPatternDot(hit: Int) {
+        if (selectedDots.contains(hit)) return
+        val next = ArrayList<Int>(selectedDots.size + 2)
+        next.addAll(selectedDots)
+        if (selectedDots.isNotEmpty()) {
+            val mid = interpolatePatternMidpoint(selectedDots.last(), hit)
+            if (mid != null && !next.contains(mid)) {
+                next.add(mid)
+            }
+        }
+        next.add(hit)
+        selectedDots = next
+        haptics.performStepTick()
+    }
+
+    fun submitPattern(pattern: List<Int>) {
+        if (isVerifying) return
+        if (pattern.size >= 4) {
+            isVerifying = true
+            scope.launch {
+                try {
+                    if (onVerifyPattern(pattern)) {
+                        onSuccess()
+                    } else {
+                        haptics.performBoundaryBump()
+                        isError = true
+                    }
+                } finally {
+                    isVerifying = false
+                }
+            }
+        } else if (pattern.isNotEmpty()) {
+            haptics.performBoundaryBump()
+            isError = true
         }
     }
 
@@ -1125,137 +1324,222 @@ private fun AppLockerPatternPad(
     val inactiveColor = MaterialTheme.colorScheme.outlineVariant
     val patternHint = stringResource(R.string.pattern_accessibility_hint)
 
-    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-        Box(
-            modifier = Modifier
-                .height(24.dp)
-                .padding(bottom = 4.dp)
-                .semantics { liveRegion = LiveRegionMode.Assertive },
-            contentAlignment = Alignment.Center,
-        ) {
-            if (isError) {
-                Text(
-                    text = stringResource(com.android.axion.sandbox.shared.R.string.pattern_error_incorrect),
-                    style = MaterialTheme.typography.labelMediumEmphasized,
-                    color = errorColor,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
+    BoxWithConstraints(
+        modifier = Modifier.fillMaxWidth(),
+        contentAlignment = Alignment.Center,
+    ) {
+        val padSide = minOf(256.dp, maxWidth).coerceAtLeast(180.dp)
 
-        Box(
-            modifier = Modifier
-                .size(256.dp)
-                .clip(RoundedCornerShape(PreferenceTokens.CornerRadiusOuter))
-                .background(MaterialTheme.colorScheme.surfaceContainerLow)
-                .border(
-                    width = 1.dp,
-                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f),
-                    shape = RoundedCornerShape(PreferenceTokens.CornerRadiusOuter),
-                )
-                .semantics { contentDescription = patternHint }
-                .onSizeChanged { padSize = it }
-                .pointerInput(dotPositions) {
-                    detectDragGestures(
-                        onDragStart = { offset ->
-                            isError = false
-                            selectedDots = emptyList()
-                            currentTouch = offset
-                            val hit = findNearestDot(offset, dotPositions, touchRadius)
-                            if (hit != null) {
-                                selectedDots = listOf(hit)
-                                haptics.performStepTick()
-                            }
-                        },
-                        onDrag = { change, _ ->
-                            currentTouch = change.position
-                            val hit = findNearestDot(change.position, dotPositions, touchRadius)
-                            if (hit != null && !selectedDots.contains(hit)) {
-                                selectedDots = selectedDots + hit
-                                haptics.performStepTick()
-                            }
-                        },
-                        onDragEnd = {
-                            currentTouch = null
-                            if (selectedDots.size >= 4) {
-                                if (onVerifyPattern(selectedDots)) {
-                                    onSuccess()
-                                } else {
-                                                        haptics.performBoundaryBump()
-                                    isError = true
-                                }
-                            } else if (selectedDots.isNotEmpty()) {
-                                                haptics.performBoundaryBump()
-                                isError = true
-                            }
-                        },
-                        onDragCancel = {
-                            currentTouch = null
-                            selectedDots = emptyList()
-                        },
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Box(
+                modifier = Modifier
+                    .defaultMinSize(minHeight = 24.dp)
+                    .padding(bottom = 4.dp)
+                    .semantics { liveRegion = LiveRegionMode.Assertive },
+                contentAlignment = Alignment.Center,
+            ) {
+                if (isError) {
+                    Text(
+                        text = stringResource(com.android.axion.sandbox.shared.R.string.pattern_error_incorrect),
+                        style = MaterialTheme.typography.labelMediumEmphasized,
+                        color = errorColor,
+                        maxLines = 2,
+                        textAlign = TextAlign.Center,
+                        overflow = TextOverflow.Ellipsis,
                     )
-                },
-        ) {
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                val positions = if (dotPositions.isNotEmpty()) {
-                    dotPositions
-                } else {
-                    computePatternDotPositions(IntSize(size.width.toInt(), size.height.toInt()))
                 }
+            }
 
-                val lineColor = if (isError) errorColor else primaryColor
-                if (selectedDots.size > 1) {
-                    for (i in 0 until selectedDots.size - 1) {
-                        val from = positions[selectedDots[i]]
-                        val to = positions[selectedDots[i + 1]]
-                        if (from != null && to != null) {
+            Box(
+                modifier = Modifier
+                    .size(padSide)
+                    .clip(RoundedCornerShape(PreferenceTokens.CornerRadiusOuter))
+                    .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                    .border(
+                        width = 1.dp,
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f),
+                        shape = RoundedCornerShape(PreferenceTokens.CornerRadiusOuter),
+                    )
+                    .semantics { contentDescription = patternHint }
+                    .onSizeChanged { padSize = it }
+                    .pointerInput(dotPositions, touchExplorationEnabled) {
+                        if (touchExplorationEnabled) return@pointerInput
+                        detectDragGestures(
+                            onDragStart = { offset ->
+                                if (isVerifying) return@detectDragGestures
+                                isError = false
+                                selectedDots = emptyList()
+                                currentTouch = offset
+                                val hit = findNearestDot(offset, dotPositions, touchRadius)
+                                if (hit != null) {
+                                    appendPatternDot(hit)
+                                }
+                            },
+                            onDrag = { change, _ ->
+                                if (isVerifying) return@detectDragGestures
+                                currentTouch = change.position
+                                val hit = findNearestDot(change.position, dotPositions, touchRadius)
+                                if (hit != null) {
+                                    appendPatternDot(hit)
+                                }
+                            },
+                            onDragEnd = {
+                                currentTouch = null
+                                submitPattern(selectedDots)
+                            },
+                            onDragCancel = {
+                                currentTouch = null
+                                selectedDots = emptyList()
+                            },
+                        )
+                    },
+            ) {
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val positions = if (dotPositions.isNotEmpty()) {
+                        dotPositions
+                    } else {
+                        computePatternDotPositions(IntSize(size.width.toInt(), size.height.toInt()))
+                    }
+
+                    val lineColor = if (isError) errorColor else primaryColor
+                    if (selectedDots.size > 1) {
+                        for (i in 0 until selectedDots.size - 1) {
+                            val from = positions[selectedDots[i]]
+                            val to = positions[selectedDots[i + 1]]
+                            if (from != null && to != null) {
+                                drawLine(
+                                    color = lineColor,
+                                    start = from,
+                                    end = to,
+                                    strokeWidth = 7.dp.toPx(),
+                                    cap = StrokeCap.Round,
+                                )
+                            }
+                        }
+                    }
+
+                    val touch = currentTouch
+                    if (selectedDots.isNotEmpty() && touch != null) {
+                        positions[selectedDots.last()]?.let { last ->
                             drawLine(
-                                color = lineColor,
-                                start = from,
-                                end = to,
+                                color = lineColor.copy(alpha = 0.45f),
+                                start = last,
+                                end = touch,
                                 strokeWidth = 7.dp.toPx(),
                                 cap = StrokeCap.Round,
                             )
                         }
                     }
-                }
 
-                val touch = currentTouch
-                if (selectedDots.isNotEmpty() && touch != null) {
-                    positions[selectedDots.last()]?.let { last ->
-                        drawLine(
-                            color = lineColor.copy(alpha = 0.45f),
-                            start = last,
-                            end = touch,
-                            strokeWidth = 7.dp.toPx(),
-                            cap = StrokeCap.Round,
-                        )
-                    }
-                }
-
-                positions.forEach { (idx, center) ->
-                    val active = selectedDots.contains(idx)
-                    val color = when {
-                        isError && active -> errorColor
-                        active -> primaryColor
-                        else -> inactiveColor
-                    }
-                    if (active) {
+                    positions.forEach { (idx, center) ->
+                        val active = selectedDots.contains(idx)
+                        val color = when {
+                            isError && active -> errorColor
+                            active -> primaryColor
+                            else -> inactiveColor
+                        }
+                        if (active) {
+                            drawCircle(
+                                color = color.copy(alpha = 0.22f),
+                                radius = dotRadius * 2.3f,
+                                center = center,
+                            )
+                        }
                         drawCircle(
-                            color = color.copy(alpha = 0.22f),
-                            radius = dotRadius * 2.3f,
+                            color = color,
+                            radius = if (active) dotRadius * 1.25f else dotRadius * 0.85f,
                             center = center,
                         )
                     }
-                    drawCircle(
-                        color = color,
-                        radius = if (active) dotRadius * 1.25f else dotRadius * 0.85f,
-                        center = center,
-                    )
+                }
+
+                if (touchExplorationEnabled) {
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        for (row in 0 until 3) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .weight(1f),
+                            ) {
+                                for (col in 0 until 3) {
+                                    val idx = row * 3 + col
+                                    val active = selectedDots.contains(idx)
+                                    val dotDesc = stringResource(
+                                        if (active) {
+                                            R.string.pattern_dot_selected_description
+                                        } else {
+                                            R.string.pattern_dot_description
+                                        },
+                                        row + 1,
+                                        col + 1,
+                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .fillMaxHeight()
+                                            .semantics {
+                                                contentDescription = dotDesc
+                                                selected = active
+                                            }
+                                            .clickable(
+                                                enabled = !isVerifying && !active,
+                                                role = Role.Button,
+                                            ) {
+                                                isError = false
+                                                appendPatternDot(idx)
+                                            },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (touchExplorationEnabled) {
+                Spacer(modifier = Modifier.height(10.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    TextButton(
+                        onClick = {
+                            isError = false
+                            selectedDots = emptyList()
+                        },
+                        enabled = selectedDots.isNotEmpty() && !isVerifying,
+                        modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+                    ) {
+                        Text(text = stringResource(R.string.pattern_action_clear))
+                    }
+                    ExpressiveMorphButton(
+                        onClick = { submitPattern(selectedDots) },
+                        enabled = selectedDots.size >= 4 && !isVerifying,
+                        selected = true,
+                        restingPreset = ExpressiveShapePreset.PILL,
+                        pressedPreset = ExpressiveShapePreset.SQUIRCLE,
+                        selectedPreset = ExpressiveShapePreset.PILL,
+                        modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+                    ) {
+                        Text(text = stringResource(R.string.pattern_action_submit))
+                    }
                 }
             }
         }
+    }
+}
+
+private fun interpolatePatternMidpoint(from: Int, to: Int): Int? {
+    val r1 = from / 3
+    val c1 = from % 3
+    val r2 = to / 3
+    val c2 = to % 3
+    val dr = r2 - r1
+    val dc = c2 - c1
+    return if (dr % 2 == 0 && dc % 2 == 0 && (dr != 0 || dc != 0)) {
+        ((r1 + r2) / 2) * 3 + ((c1 + c2) / 2)
+    } else {
+        null
     }
 }
 
