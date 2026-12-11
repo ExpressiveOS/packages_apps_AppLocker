@@ -427,6 +427,7 @@ class AuthenticateActivity : ComponentActivity() {
                 BiometricManager.Authenticators.BIOMETRIC_STRONG or
                     BiometricManager.Authenticators.BIOMETRIC_WEAK,
             )
+            .setConfirmationRequired(false)
             .build()
 
         biometricCancellationSignal?.cancel()
